@@ -71,7 +71,9 @@ class FirebasePushSender
                     'token'        => $token,
                     'notification' => ['title' => $title, 'body' => $body],
                     'data'         => $data,
-                    'android'      => ['priority' => 'high', 'notification' => ['channel_id' => self::PRIVATE_CHANNEL]],
+                    'android'      => ['priority' => 'high', 'notification' => [
+                        'channel_id' => ($data['type'] ?? null) === 'push_announcement' ? self::TOPIC : self::PRIVATE_CHANNEL,
+                    ]],
                 ],
             ]);
         if ($response->serverError() || in_array($response->status(), [408, 429], true)) {

@@ -90,7 +90,7 @@ class PushAnnouncements extends Page implements HasForms
     {
         abort_unless(static::canAccess(), 403);
 
-        return PushAnnouncement::query()->latest('id')->limit(25)->get();
+        return PushAnnouncement::query()->withRecipientCounts()->latest('id')->limit(25)->get();
     }
 
     public function sendAction(): Action
@@ -101,7 +101,7 @@ class PushAnnouncements extends Page implements HasForms
             ->disabled(fn (): bool => !$this->firebaseConfigured)
             ->requiresConfirmation()
             ->modalHeading('Push xabarni yuborish')
-            ->modalDescription('Xabar barcha do‘konlardagi umumiy e’lonlarga obuna bo‘lgan Android qurilmalarga yuboriladi.')
+            ->modalDescription('Xabar barcha do‘konlardagi push tokeni ro‘yxatdan o‘tgan faol Android qurilmalarga yuboriladi.')
             ->modalSubmitActionLabel('Barchaga yuborish')
             ->mountUsing(fn (): array => $this->validatedMessage())
             ->action(fn () => $this->queueAnnouncement());
@@ -132,10 +132,11 @@ class PushAnnouncements extends Page implements HasForms
                 $announcement = PushAnnouncement::query()->firstOrCreate(
                     ['request_id' => $this->requestId],
                     [
-                        'sent_by'     => $user->id,
-                        'sender_name' => $user->name,
-                        'title'       => trim($data['title']),
-                        'body'        => trim($data['body']),
+                        'sent_by'            => $user->id,
+                        'sender_name'        => $user->name,
+                        'title'              => trim($data['title']),
+                        'body'               => trim($data['body']),
+                        'recipients_tracked' => true,
                     ],
                 );
 

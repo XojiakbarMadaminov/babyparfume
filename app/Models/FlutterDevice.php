@@ -4,6 +4,7 @@ namespace App\Models;
 
 use Illuminate\Database\Eloquent\Model;
 use Laravel\Sanctum\PersonalAccessToken;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 
@@ -27,6 +28,16 @@ class FlutterDevice extends Model
     }
 
     protected $hidden = ['push_token', 'push_token_hash'];
+
+    public function scopeAnnouncementRecipients(Builder $query): void
+    {
+        $query->where('platform', 'android')
+            ->whereNull('revoked_at')
+            ->whereNotNull('push_token')
+            ->whereNotNull('push_token_hash')
+            ->whereHas('token', fn (Builder $query) => $query
+                ->where(fn (Builder $query) => $query->whereNull('expires_at')->orWhere('expires_at', '>', now())));
+    }
 
     public function user(): BelongsTo
     {
