@@ -170,8 +170,12 @@ public sealed class PrintDevice : IDisposable
     }
     public void Page(string path)
     {
+        using var image = Image.FromFile(path);
+        Page(image);
+    }
+    public void Page(Image image)
+    {
         if (StartPage(dc) <= 0) throw new Win32Exception();
-        using (var image = Image.FromFile(path))
         using (var graphics = Graphics.FromHdc(dc))
         {
             graphics.PageUnit = GraphicsUnit.Pixel;

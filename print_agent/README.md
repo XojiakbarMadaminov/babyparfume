@@ -2,14 +2,14 @@
 
 Laravel/cPanel internet orqali topshiriqlarni saqlaydi. Flutter chek yoki barcode PDFni oldindan ko‘rsatadi va topshiriq yuboradi. Do‘kon kompyuteridagi C# agent PDFni tekshiradi, Windowsning PDF rendererida tayyorlaydi va admin tanlagan printerga dialogsiz uzatadi. .NET dastur **do‘kon kompyuterida** ishlaydi; cPanelga .NET runtime, VPS yoki doimiy queue worker kerak emas.
 
-Bu V1: har do‘konga bitta faol kompyuter, internet orqali ulanish. Kompyuter va telefon bir Wi‑Fi tarmog‘ida bo‘lishi shart emas. Agent yoqilgan, Windows foydalanuvchisi tizimga kirgan va printer drayveri shu foydalanuvchiga ko‘rinadigan bo‘lishi kerak.
+Har do‘konda bitta faol kompyuter bo‘ladi. Agent yoqilgan, Windows foydalanuvchisi tizimga kirgan va printer drayveri shu foydalanuvchiga ko‘rinadigan bo‘lishi kerak. Cheklar server orqali yuboriladi. Narx yorliqlari uchun Flutter avval do‘konning mahalliy tarmog‘ida agentga ulanadi. Topshiriqni uzatishdan oldin ulanish amalga oshmasa, ilova server orqali yuboradi. Uzatish boshlanganidan so‘ng javob yo‘qolsa, **Chop etish tarixi** orqali shu topshiriqni tekshiring.
 
 ## Talablar va fayllar
 
 - Windows 11 22H2 / build 22621 yoki yangiroq, x64.
 - Windowsga o‘rnatilgan mos chek/etiketka printer drayveri. Model nomi dasturga yozilmagan; admin Windows queue nomini ro‘yxatdan tanlaydi. Har bir model, drayver va materialda fizik tekshiruv zarur.
 - Agent: `.NET 10`, WinForms, `win-x64`, self-contained. Do‘kon owneriga .NET yoki SDK o‘rnatish kerak emas.
-- Installer: `print_agent/artifacts/OsonPOSPrintAgentSetup.exe`, versiya `1.0.1`. Bu fayl Gitga kiritilmaydi, release bilan alohida tarqatiladi. Authenticode imzosi hozircha yo‘q.
+- Windows uchun `print_agent/artifacts/OsonPOSPrintAgentSetup.exe` versiyasi `1.1.0`. Bu fayl Gitga kiritilmaydi, release bilan alohida tarqatiladi. Authenticode imzosi hozircha yo‘q.
 - Renderer: Windowsning `Windows.Data.Pdf` API; alohida PDF dasturi yoki uchinchi tomon PDF renderer paketi talab qilinmaydi.
 - Flutter: rozilik bilan qo‘shilgan `printing: 5.13.4`, ilova ichidagi PDF preview uchun. Haqiqiy chop etish Windows agent orqali bajariladi.
 
@@ -52,11 +52,17 @@ APIlar: agent uchun `/api/print-agent/v1`, Flutter uchun mavjud `/api/flutter/v1
 4. Agent oynasida server HTTPS manzili, kompyuter nomi va kodni kiriting. **Kompyuterni ulash**ni bosing. Token serverda hash, kompyuterda Windows DPAPI orqali saqlanadi.
 5. Agent trayda qoladi. Oynani X bilan yopish agentni to‘xtatmaydi; traydagi **Chiqish** to‘xtatadi. **Diagnostika** printerlar va oxirgi lokal topshiriqlarni ko‘rsatadi.
 6. Admin sahifasini yangilang. Printerlarni profillarga biriktiring va printerda hozir yuklangan qog‘oz turini `receipt` yoki `barcode` qilib belgilang. `unknown` yoki boshqa turdagi qog‘ozga topshiriq yuborilmaydi.
-7. Tayyor profillar: chek 58/80 mm, etiketka 30×20 va 57×30 mm. Admin yangi o‘lchamni millimetrda, margin, nusxa limiti va barcode turini qo‘sha oladi. Windows drayveri shu o‘lchamni qabul qilishi kerak.
+7. Chek uchun 58/80 mm, yorliq uchun 30×20, 57×30, 40×30 va 38×58 mm profillar mavjud. Mavjud do‘konlarga 40×30 va 38×58 mm profillarni tugma bilan qo‘shing. **Etiketkada narx** va **Kassir tanlay oladi** kataklarini belgilang. Windows drayveri tanlangan o‘lchamni qabul qilishi kerak.
 8. Har hujjat turiga bitta standart profil belgilang. Kassir tanlay oladigan profillarda tegishli katakni yoqing. Avtomatik chek uchun standart chek profili va printer kerak; uni admin alohida yoqadi.
 9. **Test chiqarish** bilan demo hujjat yuboring. Bu savdo, mahsulot, qoldiq yoki qarz yozuvi yaratmaydi. Barcode skan bilan aynan o‘sha qiymatga qaytishini, boshidagi nollarni, matnni, orientatsiya va qog‘oz uzilishini tekshiring.
 
 Bitta qurilma chek va etiketka rejimlarini qo‘llasa ham, fizik qog‘oz va drayver rejimi o‘zgarishi kerak. Admin media belgisini ham moslashtiradi. Ikki alohida printer ishlatilsa, har biri o‘z profiliga biriktiriladi. Virtual PDF/XPS/OneNote printerlari avtomatik yo‘lga ruxsat etilmaydi.
+
+### 1.1.0 bilan mahalliy tarmoqda ishlash
+
+Avval Laravel kodini, so‘ng agent va APKni yangilang. Ushbu o‘zgarish uchun yangi migratsiya yo‘q. Windows Firewall so‘rasa, agentga faqat ishonchli do‘kon tarmog‘ida kiruvchi TCP `19463` ulanishiga ruxsat bering. Routerda portni internetga ochmang.
+
+Agent ulangach, telefonni internet orqali sinxronlang. Bir tarmoqda internet uzilsa ham, oxirgi tasdiqdan keyin 10 soatgacha yorliq yuborish mumkin. Agent va telefonning ruxsatlari amal qilishi kerak. Telefon agent sertifikatini tekshiradi. Mahalliy topshiriqlar tarixini telefon va kompyuterda ko‘rasiz. Kompyuter internetdan uzilgan bo‘lsa, serverda bekor qilingan ruxsat darhol yetib bormasligi mumkin. Zudlik bilan to‘xtatish uchun agentni traydagi **Chiqish** orqali yoping.
 
 ### 1.0.1: chek lentasi va bosiladigan en
 
@@ -67,6 +73,8 @@ XP-80C kabi drayverlar 80 mm lentani `80(72.1)` shaklida qaytaradi: lenta 80 mm,
 Yangi agentni o‘rnatishda avval traydan **Chiqish**, so‘ng setupni ustiga o‘rnating. Pairing va jurnal saqlanadi. Muddati tugagan eski topshiriq o‘rniga admindan yangi **Test hujjati chiqarish** yuboring. Bu tuzatish uchun Flutter APK yoki Laravel migratsiyasini yangilash talab qilinmaydi.
 
 ## Flutterdagi ish tartibi
+
+- **Yorliqlar** bo‘limida mahsulotni skanerlang yoki nomidan toping, nusxalar sonini kiriting, so‘ng shablon va printerni tekshiring. Mahsulotlar va `print_barcodes` ruxsatlari kerak. Server shtrix-kod topilmaganini tasdiqlasa, mahsulot yaratish huquqi bor xodimga **Yaratish** taklif qilinadi.
 
 - Sotuv natijasi yoki **Cheklar**dan chekni oching. Qo‘lda chop etish oynalarida **Oldindan ko‘rish** va **Print** yonma-yon turadi: PDF preview ixtiyoriy, **Print** hujjatni tayyorlab darhol navbatga yuboradi.
 - Mahsulot sahifasida barcode chiqarish bor. Mahsulotlar ro‘yxatida tanlab, bir nechta mahsulot uchun har biriga alohida etiketka soni kiritiladi.

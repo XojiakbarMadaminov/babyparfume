@@ -28,6 +28,11 @@ public sealed class AgentSettings
 
 public sealed class PrintProfile
 {
+    public Guid Id { get; set; }
+    public int Version { get; set; }
+    public bool Selectable { get; set; }
+    public int MaxCopies { get; set; }
+    public string? LoadedMedia { get; set; }
     public string Name { get; set; } = "";
     public string PrinterName { get; set; } = "";
     public string LocalKey { get; set; } = "";
@@ -61,6 +66,8 @@ public sealed class JobEvent
 
 public sealed class JournalEntry
 {
+    public string? LocalOwner { get; set; }
+    public string? LocalMessage { get; set; }
     public int SchemaVersion { get; set; } = 1;
     public DateTimeOffset UpdatedAt { get; set; } = DateTimeOffset.UtcNow;
     public AgentJob Job { get; set; } = new();
@@ -165,7 +172,7 @@ public sealed class AgentApi : IAgentApi, IDisposable
     }
 
     public Task<JsonElement> Pair(string code, string name, CancellationToken ct) => Post("pair", new { code, name, version = AgentVersion.Current }, ct);
-    public Task<JsonElement> Heartbeat(object printers, CancellationToken ct) => Post("heartbeat", new { version = AgentVersion.Current, printers }, ct);
+    public Task<JsonElement> Heartbeat(object printers, CancellationToken ct, object? lan = null) => Post("heartbeat", new { version = AgentVersion.Current, printers, lan }, ct);
     public async Task<AgentJob?> Claim(CancellationToken ct)
     {
         long started = Environment.TickCount64;
@@ -250,6 +257,7 @@ public sealed class JobProcessor(IAgentApi api, AgentJournal journal, IPrintAdap
     {
         foreach (var entry in journal.ReadAll())
         {
+            if (entry.LocalOwner != null) continue;
             if (entry.PendingEvent is not null)
             {
                 try { await Send(entry, entry.PendingEvent.Status, ct); }

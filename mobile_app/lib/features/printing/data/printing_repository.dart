@@ -6,16 +6,24 @@ import '../../../core/api/api_client.dart';
 import '../../../core/database/app_database.dart';
 import '../../../core/storage/secure_storage.dart';
 import '../../../core/printing/print_intent.dart';
+import '../../../core/lease/lease_manager.dart';
+import 'local_label_connection.dart';
 
 class PrintingRepository {
   final ApiClient api;
   final Future<Database> Function() _getDb;
   final DateTime Function() _now;
+  final Future<LabelChannel?> Function(Map<String, dynamic>) _connect;
+  final Future<DateTime> Function()? _serverClock;
   PrintingRepository(
       {ApiClient? apiClient,
+      Future<LabelChannel?> Function(Map<String, dynamic>)? connect,
+      Future<DateTime> Function()? serverClock,
       Future<Database> Function()? getDb,
       DateTime Function()? now})
-      : api = apiClient ?? ApiClient(storage: SecureStorageService()),
+      : _connect = connect ?? LocalLabelConnection.connect,
+        _serverClock = serverClock,
+        api = apiClient ?? ApiClient(storage: SecureStorageService()),
         _getDb = getDb ?? AppDatabase.getInstance,
         _now = now ?? DateTime.now;
 
@@ -40,6 +48,124 @@ class PrintingRepository {
             where: 'key = ?', whereArgs: ['printing_options']);
       }
       rethrow;
+    }
+  }
+
+  Future<Map<String, dynamic>?> _cachedOptions(String storeId) async {
+    final rows = await (await _getDb())
+        .query('sync_state', where: 'key = ?', whereArgs: ['printing_options']);
+    if (rows.isEmpty) return null;
+    final value = jsonDecode(rows.single['value'] as String);
+    return value is Map<String, dynamic> && value['store_id'] == storeId
+        ? value
+        : null;
+  }
+
+  Future<Map<String, dynamic>> labelOptions(String storeId) async {
+    try {
+      final cached = await _cachedOptions(storeId);
+      if (cached?['lan'] is Map &&
+          (cached!['lan']['expires'] as int) > await _localTime()) {
+        return cached;
+      }
+    } catch (_) {}
+    return options(storeId);
+  }
+
+  Future<int> _localTime() async {
+    if (_serverClock != null) {
+      return (await _serverClock()).millisecondsSinceEpoch ~/ 1000;
+    }
+    final lease = LeaseManager(storage: api.storage);
+    try {
+      return (await lease.serverNow()).millisecondsSinceEpoch ~/ 1000;
+    } finally {
+      lease.dispose();
+    }
+  }
+
+  Future<Map<String, dynamic>?> localLabels(
+      String storeId,
+      String id,
+      Map<String, dynamic> lan,
+      Map<String, dynamic> profile,
+      List<Map<String, dynamic>> pages) async {
+    final now = await _localTime();
+    if (now >= lan['expires']) return null;
+    final data = utf8.encode(jsonEncode({
+      'id': id,
+      'profile_id': profile['id'],
+      'version': profile['version'],
+      'requested_at': now,
+      'pages': pages
+    }));
+    if (data.length > 8 * 1024 * 1024) return null;
+    final channel = await _connect(lan);
+    if (channel == null) return null;
+    final job = <String, dynamic>{
+      'id': id,
+      'store_id': storeId,
+      'agent_id': lan['agent_id'],
+      'local': true,
+      'document_type': 'barcode',
+      'profile_name': profile['name'],
+      'printer_name': profile['printer_name'],
+      'status': 'unknown',
+      'created_at': DateTime.fromMillisecondsSinceEpoch(now * 1000, isUtc: true)
+          .toIso8601String(),
+      'total_labels': pages.fold<int>(0, (sum, p) => sum + (p['copies'] as int))
+    };
+    try {
+      final db = await _getDb();
+      await db.insert(
+          'sync_state', {'key': 'lan_label_$id', 'value': jsonEncode(job)},
+          conflictAlgorithm: ConflictAlgorithm.abort);
+      return await _receiveLocal(db, channel, job, data);
+    } finally {
+      channel.close();
+    }
+  }
+
+  Future<Map<String, dynamic>> _receiveLocal(Database db, LabelChannel channel,
+      Map<String, dynamic> job, Uint8List data) async {
+    try {
+      final response = await channel.send(data);
+      if (response['id'] != job['id'] ||
+          !['spooled', 'unknown', 'rejected', 'failed_before_submission']
+              .contains(response['status'])) {
+        return job;
+      }
+      final result = {
+        ...job,
+        'status': response['status'],
+        'message': response['message']
+      };
+      await db.update('sync_state', {'value': jsonEncode(result)},
+          where: 'key = ?', whereArgs: ['lan_label_${job['id']}']);
+      return result;
+    } catch (_) {
+      return job;
+    }
+  }
+
+  Future<Map<String, dynamic>> localStatus(
+      String storeId, Map<String, dynamic> job) async {
+    final lan = (await labelOptions(storeId))['lan'];
+    if (lan is! Map<String, dynamic> ||
+        job['agent_id'] != lan['agent_id'] ||
+        job['store_id'] != storeId ||
+        await _localTime() >= lan['expires']) {
+      throw StateError('Asl kompyuterga ulanib holatni tekshiring.');
+    }
+    final channel = await _connect(lan);
+    if (channel == null) {
+      throw StateError('Do‘kon tarmog‘iga ulanib qayta tekshiring.');
+    }
+    try {
+      return await _receiveLocal(await _getDb(), channel, job,
+          utf8.encode(jsonEncode({'id': job['id']})));
+    } finally {
+      channel.close();
     }
   }
 
@@ -267,10 +393,31 @@ class PrintingRepository {
       Map<String, dynamic>.from(
           (await api.get('/stores/$storeId/print-jobs/$jobId')).data['data']
               as Map);
-  Future<List<Map<String, dynamic>>> history(String storeId) async =>
-      ((await api.get('/stores/$storeId/print-jobs')).data['data'] as List)
-          .map((e) => Map<String, dynamic>.from(e as Map))
-          .toList();
+  Future<List<Map<String, dynamic>>> history(String storeId) async {
+    final rows = await (await _getDb()).query('sync_state',
+        where: 'key GLOB ?',
+        whereArgs: ['lan_label_*'],
+        orderBy: 'rowid DESC',
+        limit: 50);
+    final jobs = rows
+        .map((r) => jsonDecode(r['value'] as String) as Map<String, dynamic>)
+        .where((j) => j['store_id'] == storeId)
+        .toList();
+    try {
+      final response = await api.get('/stores/$storeId/print-jobs');
+      jobs.addAll((response.data['data'] as List).cast<Map<String, dynamic>>());
+    } on DioException catch (error) {
+      if (jobs.isEmpty || error.response != null) rethrow;
+    }
+    jobs.sort((a, b) => (DateTime.tryParse(b['created_at'].toString())
+                ?.millisecondsSinceEpoch ??
+            0)
+        .compareTo(DateTime.tryParse(a['created_at'].toString())
+                ?.millisecondsSinceEpoch ??
+            0));
+    return jobs;
+  }
+
   Future<void> cancel(String storeId, String id) async =>
       api.post('/stores/$storeId/print-jobs/$id/cancel');
 
@@ -297,8 +444,9 @@ class PrintingRepository {
             ? 'Admin qog‘oz profilini o‘zgartirgan. Sozlamalarni yangilab, qayta tasdiqlang.'
             : data['message'] as String;
       }
-      return 'Server bilan aloqa yakunlanmadi. So‘rov saqlangan; holatini qayta tekshiring.';
+      return 'Server bilan aloqa yakunlanmadi. Tarmoqni tekshiring.';
     }
+    if (e is FormatException) return e.message;
     return e.toString().replaceFirst('Bad state: ', '');
   }
 
@@ -311,6 +459,7 @@ class PrintingRepository {
         'spooled': 'Printer navbatiga yuborildi',
         'completed_reported': 'Driver yakunlangan deb bildirdi',
         'unknown': 'Chiqish holati noma’lum — printerni tekshiring',
+        'rejected': 'Topshiriq qabul qilinmadi',
         'failed_before_submission': 'Printerga yuborilmadi',
         'expired': '10 daqiqa tugadi — yangi tasdiq kerak',
         'cancelled': 'Bekor qilingan',

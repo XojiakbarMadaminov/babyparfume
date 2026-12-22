@@ -74,9 +74,14 @@ class PrintAgentService
                 }
             }
 
-            return ['server_time' => now()->toIso8601String(), 'profiles' => PrintProfile::query()
+            app(LocalPrintAccess::class)->advertise($agent, $data['lan'] ?? null);
+
+            return ['server_time' => now()->toIso8601String(), 'max_labels' => config('printing.max_labels'), 'profiles' => PrintProfile::query()
                 ->where('store_id', $agent->store_id)->where('active', true)->with('printer')
                 ->get()->map(fn (PrintProfile $p): array => ['id' => $p->id, 'version' => $p->version,
+                    'document_type'                               => $p->document_type, 'name' => $p->name, 'width_mm' => (float) $p->width_mm,
+                    'height_mm'                                   => $p->height_mm === null ? null : (float) $p->height_mm, 'max_copies' => $p->max_copies,
+                    'selectable'                                  => $p->selectable && $p->printer?->agent_id === $agent->id && $p->printer->available,
                     'printer_id'                                  => $p->printer_id, 'printer_name' => $p->printer?->name,
                     'local_key'                                   => $p->printer?->local_key, 'loaded_media' => $p->printer?->loaded_media])->all()];
         });

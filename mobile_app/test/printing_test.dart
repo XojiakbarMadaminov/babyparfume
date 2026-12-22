@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
@@ -13,7 +14,10 @@ import 'package:babyparfume_mobile/core/storage/secure_storage.dart';
 import 'package:babyparfume_mobile/core/sync/offline_sale_service.dart';
 import 'package:babyparfume_mobile/core/sync/outbox_manager.dart';
 import 'package:babyparfume_mobile/features/printing/data/printing_repository.dart';
+import 'package:babyparfume_mobile/features/printing/data/local_label_connection.dart';
 import 'package:babyparfume_mobile/features/printing/presentation/print_dialog.dart';
+import 'package:babyparfume_mobile/features/printing/presentation/label_artwork.dart';
+import 'product_screens_test.dart' show sampleProduct;
 import 'package:babyparfume_mobile/features/products/data/products_repository.dart';
 import 'offline_integrity_test.dart'
     show product, debtor, saleItems, FailingOutbox;
@@ -63,6 +67,36 @@ class PrintTransport implements HttpClientAdapter {
 
   @override
   void close({bool force = false}) {}
+}
+
+class _AgentLoopback extends IOOverrides {
+  final int testPort;
+  _AgentLoopback(this.testPort);
+
+  @override
+  Future<Socket> socketConnect(host, int port,
+      {sourceAddress, int sourcePort = 0, Duration? timeout}) {
+    expect(host.address, '192.168.1.42');
+    expect(port, 19463);
+    return super.socketConnect(InternetAddress.loopbackIPv4, testPort,
+        timeout: timeout);
+  }
+}
+
+class FakeLabelChannel implements LabelChannel {
+  final requests = <Map<String, dynamic>>[];
+  bool fail = false;
+
+  @override
+  Future<Map<String, dynamic>> send(Uint8List bytes) async {
+    final data = jsonDecode(utf8.decode(bytes)) as Map<String, dynamic>;
+    requests.add(data);
+    if (fail) throw TimeoutException('ACK lost');
+    return {'id': data['id'], 'status': 'spooled'};
+  }
+
+  @override
+  void close() {}
 }
 
 class ScreenPrinting extends PrintingRepository {
@@ -142,6 +176,137 @@ void main() {
   tearDown(() async {
     api.dio.close();
     await db.close();
+  });
+
+  final agentExe = Platform.environment['OSONPOS_AGENT_TEST_EXE'];
+  if (agentExe != null) {
+    test('Flutter sends five labels over TLS to Windows and reads the same job',
+        () async {
+      final agent = await Process.start(agentExe, ['--flutter']);
+      addTearDown(() => agent.kill());
+      final stderr = agent.stderr.transform(utf8.decoder).join();
+      final lines = agent.stdout
+          .transform(utf8.decoder)
+          .transform(const LineSplitter())
+          .asBroadcastStream();
+      final line =
+          await lines.firstWhere((line) => line.startsWith('FLUTTER '));
+      final fixture = jsonDecode(line.substring(8)) as Map<String, dynamic>;
+      final lan = fixture['lan'] as Map<String, dynamic>;
+      final profile = fixture['profile'] as Map<String, dynamic>;
+      final mobile = PrintingRepository(
+          apiClient: api,
+          getDb: () async => db,
+          serverClock: () async => DateTime.now().toUtc());
+      api.dio.httpClientAdapter = PrintTransport((o) async => (
+            200,
+            {
+              'data': {'lan': lan}
+            }
+          ));
+      await mobile.options('12');
+      final artwork = LabelArtwork(sampleProduct(), 'OsonPOS', profile);
+      final pages = [
+        {'copies': 5, 'pixels': await artwork.bitmap()}
+      ];
+      const id = 'dfaa6909-7e98-44d0-bd24-081dec578623';
+      await IOOverrides.runWithIOOverrides(() async {
+        final job = await mobile.localLabels('12', id, lan, profile, pages);
+        expect(job?['status'], 'spooled');
+        expect(job?['total_labels'], 5);
+        final status = await mobile.localStatus('12', job!);
+        expect(status['id'], id);
+        expect(status['status'], 'spooled');
+      }, _AgentLoopback(fixture['port'] as int));
+      expect(await agent.exitCode, 0, reason: await stderr);
+    });
+  }
+
+  test(
+      'only a confirmed product miss offers creation and server hits populate the local store',
+      () async {
+    final products = ProductsRepository(
+        getDb: () async => db, apiClient: api, outboxManager: outbox);
+    int calls = 0;
+    api.dio.httpClientAdapter = PrintTransport((o) async {
+      calls++;
+      expect(o.path, '/stores/1/products/lookup');
+      final code = o.queryParameters['barcode'];
+      if (code == '123') {
+        return (
+          404,
+          {
+            'error': {'code': 'product_not_found'}
+          }
+        );
+      }
+      if (code == '456') {
+        return (
+          404,
+          {
+            'error': {'code': 'store_not_found'}
+          }
+        );
+      }
+      return (
+        200,
+        {
+          'data': {...product(), 'id': '764', 'barcode': code}
+        }
+      );
+    });
+    expect(await products.lookupScanned('1', '123'), isNull);
+    await expectLater(
+        products.lookupScanned('1', '456'), throwsA(isA<DioException>()));
+    expect((await products.lookupScanned('1', '000008'))?.id, '764');
+    expect((await products.lookupScanned('1', '000008'))?.barcode, '000008');
+    expect(calls, 3);
+  });
+
+  test(
+      'LAN fallback is possible only before sending, lost acknowledgements are queried without resubmission',
+      () async {
+    final channel = FakeLabelChannel();
+    final lan = {
+      'expires': now.millisecondsSinceEpoch ~/ 1000 + 1000,
+      'agent_id': 'paired'
+    };
+    bool reachable = false;
+    repo = PrintingRepository(
+        getDb: () async => db,
+        apiClient: api,
+        now: () => now,
+        serverClock: () async => now,
+        connect: (_) async => reachable ? channel : null);
+    api.dio.httpClientAdapter = PrintTransport((o) async => (
+          200,
+          {
+            'data': {...printOptions(), 'lan': lan}
+          }
+        ));
+    await repo.options('1');
+    final profile =
+        Map<String, dynamic>.from((printOptions()['profiles'] as List).first);
+    final pages = [
+      {'copies': 5, 'pixels': 'AA=='}
+    ];
+    expect(await repo.localLabels('1', 'a', lan, profile, pages), isNull);
+    reachable = true;
+    channel.fail = true;
+    final sent = await repo.localLabels('1', 'a', lan, profile, pages);
+    expect(sent?['status'], 'unknown');
+    expect(sent?['total_labels'], 5);
+    channel.fail = false;
+    final result = await repo.localStatus('1', sent!);
+    expect(result['status'], 'spooled');
+    expect(channel.requests.last, {'id': 'a'});
+    expect(channel.requests.where((r) => r.containsKey('pages')).length, 1);
+    expect(await repo.intent('a'), isNull);
+    expect(
+        await repo.localLabels(
+            '1', 'b', {...lan, 'expires': 0}, profile, pages),
+        isNull);
+    expect(channel.requests.length, 2);
   });
 
   test('automatic intent commits with the sale and preserves discounts and IDs',

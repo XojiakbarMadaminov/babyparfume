@@ -166,6 +166,33 @@ class ProductsRepository {
     return LocalProduct.fromMap(r, stockQuantity: stock);
   }
 
+  Future<LocalProduct?> lookupScanned(String storeId, String barcode) async {
+    final local = await findByBarcode(storeId, barcode);
+    if (local != null) return local;
+    try {
+      final response = await _api.get('/stores/$storeId/products/lookup',
+          queryParameters: {'barcode': barcode});
+      final data = Map<String, dynamic>.from(response.data['data'] as Map);
+      if (data['barcode'] != barcode) {
+        throw StateError('Shtrix-kod mos kelmadi.');
+      }
+      final db = await _getDb();
+      await db.transaction((txn) => LocalCache.product(txn, storeId, data));
+      final product = await getProduct(storeId, data['id'].toString());
+      if (product == null) throw StateError('Mahsulot saqlanmadi.');
+      return product;
+    } on DioException catch (error) {
+      final data = error.response?.data;
+      if (error.response?.statusCode == 404 &&
+          data is Map &&
+          data['error'] is Map &&
+          data['error']['code'] == 'product_not_found') {
+        return null;
+      }
+      rethrow;
+    }
+  }
+
   Future<LocalProduct?> getProduct(String storeId, String productId) async {
     final db = await _getDb();
     final rows = await db.rawQuery('''

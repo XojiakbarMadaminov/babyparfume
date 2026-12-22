@@ -7,7 +7,7 @@ static class DemoReceiptPdf
     {
         string width = (80 * 72 / 25.4).ToString("0.####", CultureInfo.InvariantCulture);
         string height = (90 * 72 / 25.4).ToString("0.####", CultureInfo.InvariantCulture);
-        string content = "BT /F1 12 Tf 12 225 Td (OSONPOS TEST - 1.0.1) Tj "
+        string content = $"BT /F1 12 Tf 12 225 Td (OSONPOS TEST - {OsonPos.PrintAgent.AgentVersion.Current}) Tj "
             + "0 -24 Td /F1 10 Tf (80 mm receipt / printer check) Tj "
             + "0 -20 Td (0123456789 - ABCDEFGHIJ) Tj "
             + "0 -20 Td (NO SALE / STOCK / DEBT CREATED) Tj "

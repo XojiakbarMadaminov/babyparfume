@@ -41,7 +41,12 @@
             @endforeach
             <label class="flex items-center gap-2"><input type="checkbox" wire:model="autoReceipt">Sotuvdan keyin standart chekni avtomatik chiqarish</label>
             @foreach($errors->all() as $error)<p class="text-red-600 dark:text-red-400">{{ $error }}</p>@endforeach
-            <div class="flex flex-wrap gap-3"><x-filament::button type="submit" wire:loading.attr="disabled">Sozlamalarni saqlash</x-filament::button><x-filament::button type="button" color="gray" wire:click="addProfile">O‘lcham qo‘shish</x-filament::button></div>
+            <div class="flex flex-wrap gap-3">
+                <x-filament::button type="submit" wire:loading.attr="disabled">Sozlamalarni saqlash</x-filament::button>
+                <x-filament::button type="button" color="gray" wire:click="addProfile">O‘lcham qo‘shish</x-filament::button>
+                <x-filament::button type="button" color="gray" wire:click="addProfile('40x30')">+ Narx yorlig‘i 40×30</x-filament::button>
+                <x-filament::button type="button" color="gray" wire:click="addProfile('38x58')">+ Vertikal 38×58</x-filament::button>
+            </div>
         </form>
         <x-filament::section heading="Oxirgi chop etish topshiriqlari">
             <div class="space-y-2">@forelse($jobs as $job)<div class="flex flex-wrap gap-3 border-b border-gray-200 py-2 dark:border-gray-700"><span>{{ $job->created_at->format('d.m H:i') }}</span><span>{{ $job->document->profile_snapshot['name'] }}</span><span>{{ $job->status }}</span><span>{{ $job->error_code }}</span></div>@empty<p>Topshiriqlar mavjud emas.</p>@endforelse</div>

@@ -4,6 +4,7 @@ import '../../../core/theme/app_colors.dart';
 import '../../../core/utils/currency_format.dart';
 import '../data/products_repository.dart';
 import 'barcode_scanner_sheet.dart';
+import 'scanned_product.dart';
 import 'product_form_dialog.dart';
 import 'product_detail_screen.dart';
 import 'product_widgets.dart';
@@ -85,9 +86,15 @@ class _ProductsScreenState extends State<ProductsScreen> {
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
       builder: (context) => BarcodeScannerSheet(
-        onBarcodeScanned: (scannedBarcode) {
-          _searchController.text = scannedBarcode;
-          _searchQuery = scannedBarcode;
+        onBarcodeScanned: (scannedBarcode) async {
+          final product = await resolveScannedProduct(this.context,
+              repository: _repository,
+              storeId: widget.storeId,
+              barcode: scannedBarcode,
+              canCreate: widget.canCreate);
+          if (!mounted || product == null) return;
+          _searchController.text = product.barcode ?? scannedBarcode;
+          _searchQuery = _searchController.text;
           _loadProducts();
         },
       ),

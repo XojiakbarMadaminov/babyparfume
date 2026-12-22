@@ -44,14 +44,26 @@ public sealed class AgentRuntime(AgentSettings settings) : IDisposable
 {
     private readonly CancellationTokenSource cancellation = new();
     private AgentApi? api;
+    private LocalLabelServer? local;
+    private readonly SemaphoreSlim printerLock = new(1);
+    private string localStatus = "";
     private Task? task;
     private DateTimeOffset lastPrune = DateTimeOffset.MinValue;
     public event Action<string>? StatusChanged;
     public void Start()
     {
-        api = new AgentApi(settings.ServerUrl, TokenProtection.Unprotect(settings.ProtectedToken));
-        var processor = new JobProcessor(api, new AgentJournal(Path.Combine(AgentStorage.Root, "journal", Guid.Parse(settings.AgentId).ToString())), new WindowsPdfPrinter(Path.Combine(AgentStorage.Root, "cache", Guid.Parse(settings.AgentId).ToString())));
-        task = Task.Run(() => Task.WhenAll(Poll(processor, cancellation.Token), Heartbeat(cancellation.Token)), cancellation.Token);
+        var token = TokenProtection.Unprotect(settings.ProtectedToken);
+        api = new AgentApi(settings.ServerUrl, token);
+        var journal = new AgentJournal(Path.Combine(AgentStorage.Root, "journal", Guid.Parse(settings.AgentId).ToString()));
+        var processor = new JobProcessor(api, journal, new WindowsPdfPrinter(Path.Combine(AgentStorage.Root, "cache", Guid.Parse(settings.AgentId).ToString())));
+        try
+        {
+            local = new(settings, token, journal, printerLock);
+            localStatus = " · LAN " + LocalLabelServer.Port;
+        }
+        catch (Exception e) { localStatus = " · LAN ishlamadi: " + e.Message; }
+        var ct = cancellation.Token;
+        task = Task.Run(() => Task.WhenAll(Poll(processor, ct), Heartbeat(ct), local?.Listen(ct) ?? Task.CompletedTask), ct);
     }
     private async Task Poll(JobProcessor processor, CancellationToken ct)
     {
@@ -65,14 +77,16 @@ public sealed class AgentRuntime(AgentSettings settings) : IDisposable
                 if (job is not null)
                 {
                     StatusChanged?.Invoke("Tayyorlanmoqda: " + job.Profile.Name);
-                    await processor.Execute(job, ct);
+                    await printerLock.WaitAsync(ct);
+                    try { await processor.Execute(job, ct); } finally { printerLock.Release(); }
                     StatusChanged?.Invoke("Topshiriq qayd etildi. Holatni OsonPOSda tekshiring.");
+                    continue;
                 }
                 await Task.Delay(2000, ct);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
             catch (AgentHttpException e) when (e.Status == System.Net.HttpStatusCode.Unauthorized)
-            { StatusChanged?.Invoke(e.Message); cancellation.Cancel(); return; }
+            { cancellation.Cancel(); local?.Revoke(); StatusChanged?.Invoke(e.Message); return; }
             catch (Exception e)
             {
                 StatusChanged?.Invoke(e is HttpRequestException or TaskCanceledException ? "Server bilan aloqa yo‘q. Navbat saqlangan." : e.Message);
@@ -87,10 +101,15 @@ public sealed class AgentRuntime(AgentSettings settings) : IDisposable
             try
             {
                 var printers = WindowsPrinters.List().Select(p => new { local_key = p.LocalKey, name = p.Name, driver = p.Driver }).ToArray();
-                await api!.Heartbeat(printers, ct);
-                StatusChanged?.Invoke("Serverga ulangan · " + printers.Length + " printer");
+                var data = await api!.Heartbeat(printers, ct, local?.Advertisement());
+                local?.Update(data, ct);
+                StatusChanged?.Invoke("Serverga ulangan · " + printers.Length + " printer" + localStatus);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
+            catch (AgentHttpException e) when (e.Status == System.Net.HttpStatusCode.Unauthorized)
+            { cancellation.Cancel(); local?.Revoke(); StatusChanged?.Invoke(e.Message); return; }
+            catch (AgentHttpException e) when (e.Status == System.Net.HttpStatusCode.Forbidden)
+            { local?.Revoke(); StatusChanged?.Invoke("Chop etish o‘chirilgan. Admin ruxsatini tekshiring."); }
             catch (Exception e) { StatusChanged?.Invoke(e is AgentHttpException ? e.Message : "Aloqa tekshirilmoqda..."); }
             try { await Task.Delay(15000, ct); } catch (OperationCanceledException) { return; }
         }
@@ -112,7 +131,7 @@ public sealed class AgentRuntime(AgentSettings settings) : IDisposable
             }
         }
     }
-    public void Dispose() { cancellation.Cancel(); api?.Dispose(); }
+    public void Dispose() { cancellation.Cancel(); local?.Dispose(); api?.Dispose(); }
 }
 
 public static class AgentInstallation

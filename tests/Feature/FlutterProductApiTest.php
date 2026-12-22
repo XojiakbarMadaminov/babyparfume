@@ -140,6 +140,7 @@ it('looks up a product by barcode within the store', function (): void {
     // In Store B lookup should fail (404)
     $this->withToken($this->token)
         ->getJson("/api/flutter/v1/stores/{$this->storeB->id}/products/lookup?barcode=4781234567890")
+        ->assertJsonPath('error.code', 'product_not_found')
         ->assertNotFound();
 });
 

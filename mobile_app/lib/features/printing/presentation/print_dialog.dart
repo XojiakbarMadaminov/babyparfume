@@ -1,15 +1,18 @@
 import 'dart:async';
 import 'dart:typed_data';
+import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:printing/printing.dart';
 import 'package:uuid/uuid.dart';
 import '../../products/data/products_repository.dart';
 import '../data/printing_repository.dart';
+import 'label_artwork.dart';
 
 class PrintDialog extends StatefulWidget {
   final String storeId;
   final String? receiptId;
   final List<LocalProduct> products;
+  final Map<String, int>? initialQuantities;
   final Map<String, dynamic>? existingJob;
   final PrintingRepository? repository;
   final Widget Function(Uint8List)? previewBuilder;
@@ -18,6 +21,7 @@ class PrintDialog extends StatefulWidget {
       required this.storeId,
       this.receiptId,
       this.products = const [],
+      this.initialQuantities,
       this.existingJob,
       this.repository,
       this.previewBuilder});
@@ -41,6 +45,22 @@ class _PrintDialogState extends State<PrintDialog> {
   bool _loading = true;
   bool _busy = false;
   bool _online = false;
+  Map<String, dynamic>? _lan;
+  String _storeName = '';
+  int _maxLabels = 1000;
+  bool get _local => _job?['local'] == true;
+  bool get _labels => widget.initialQuantities != null;
+  bool get _done =>
+      (_locked && _job == null && !_canReset) ||
+      [
+        'queued',
+        'claimed',
+        'rendering',
+        'submitting',
+        'spooled',
+        'completed_reported',
+        'unknown'
+      ].contains(_job?['status']);
   bool _canReset = false;
   bool _canReprintReceipt = false;
   Timer? _timer;
@@ -57,7 +77,8 @@ class _PrintDialogState extends State<PrintDialog> {
     super.initState();
     _repo = widget.repository ?? PrintingRepository();
     for (final p in widget.products) {
-      _quantities[p.id] = TextEditingController(text: '1');
+      _quantities[p.id] = TextEditingController(
+          text: (widget.initialQuantities?[p.id] ?? 1).toString());
     }
     _job = widget.existingJob;
     _load();
@@ -87,6 +108,7 @@ class _PrintDialogState extends State<PrintDialog> {
         } catch (_) {}
       }
       if (_job != null) {
+        if (!mounted) return;
         _watch();
         setState(() => _loading = false);
         return;
@@ -104,18 +126,29 @@ class _PrintDialogState extends State<PrintDialog> {
           return;
         }
       }
-      final data = await _repo.options(widget.storeId);
+      final data = !_receipt && !fresh
+          ? await _repo.labelOptions(widget.storeId)
+          : await _repo.options(widget.storeId);
+      _storeName = data['store_name']?.toString() ?? '';
+      _maxLabels = (data['max_labels'] as num?)?.toInt() ?? 1000;
+      _lan = data['lan'] as Map<String, dynamic>?;
       _online = data['agent_online'] == true;
       _profiles = (data['profiles'] as List)
-          .map((p) => Map<String, dynamic>.from(p as Map))
+          .map((p) => <String, dynamic>{
+                ...Map<String, dynamic>.from(p as Map),
+                if (p['layout'] is List) 'layout': <String, dynamic>{}
+              })
           .where((p) =>
               p['document_type'] == (_receipt ? 'receipt' : 'barcode') &&
               p['selectable'] == true)
           .toList();
       if (_profiles.isNotEmpty) {
+        final priced = _profiles.where(
+            (p) => p['layout'] is Map && p['layout']['show_price'] == true);
+        final choices = _labels && priced.isNotEmpty ? priced : _profiles;
         _profileId =
-            (_profiles.where((p) => p['is_default'] == true).firstOrNull ??
-                    _profiles.first)['id']
+            (choices.where((p) => p['is_default'] == true).firstOrNull ??
+                    choices.first)['id']
                 .toString();
         _copies.text = _profile?['default_copies'].toString() ?? '1';
       }
@@ -150,6 +183,10 @@ class _PrintDialogState extends State<PrintDialog> {
         'items': widget.products
             .map((item) => {
                   'product_id': item.id,
+                  if (_lan != null) ...{
+                    'expected_barcode': item.barcode,
+                    'expected_price': item.price.round(),
+                  },
                   'copies': int.parse(_quantities[item.id]!.text)
                 })
             .toList(),
@@ -160,6 +197,31 @@ class _PrintDialogState extends State<PrintDialog> {
     if (_busy ||
         _profile == null ||
         !(_form.currentState?.validate() ?? false)) {
+      return;
+    }
+    if (!_receipt && _lan != null) {
+      await showDialog<void>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+                  title: const Text('Yorliqlar namunasi'),
+                  content: SizedBox(
+                      width: 400,
+                      child: ListView(shrinkWrap: true, children: [
+                        for (final item in widget.products) ...[
+                          Text(
+                              '${item.name} · ${_quantities[item.id]!.text} ta'),
+                          const SizedBox(height: 8),
+                          SizedBox(
+                              height: 200,
+                              child: LabelSample(item, _storeName, _profile!)),
+                          const SizedBox(height: 16)
+                        ]
+                      ])),
+                  actions: [
+                    TextButton(
+                        onPressed: () => Navigator.pop(ctx),
+                        child: const Text('Yopish'))
+                  ]));
       return;
     }
     setState(() {
@@ -186,6 +248,24 @@ class _PrintDialogState extends State<PrintDialog> {
     }
   }
 
+  Future<Map<String, dynamic>?> _tryLocal(String id) async {
+    if (_receipt || _lan == null || _preview != null) return null;
+    final pages = <Map<String, dynamic>>[];
+    int bytes = 0;
+    for (final item in widget.products) {
+      if (item.storeId != widget.storeId) throw StateError('Do‘kon mos emas.');
+      final artwork = LabelArtwork(item, _storeName, _profile!);
+      bytes += ((artwork.width + 7) ~/ 8) * artwork.height;
+      if (bytes > 6000000) return null;
+      pages.add({
+        'copies': int.parse(_quantities[item.id]!.text),
+        'pixels': await artwork.bitmap()
+      });
+    }
+    if (!mounted) throw StateError('Chop etish bekor qilindi.');
+    return _repo.localLabels(widget.storeId, id, _lan!, _profile!, pages);
+  }
+
   Future<void> _submit() async {
     if (_busy ||
         _locked ||
@@ -196,8 +276,24 @@ class _PrintDialogState extends State<PrintDialog> {
       _error = null;
     });
     try {
+      if (!_receipt &&
+          (widget.products.length > 100 ||
+              _quantities.values
+                      .fold<int>(0, (sum, c) => sum + int.parse(c.text)) >
+                  _maxLabels)) {
+        throw StateError(
+            '100 xil mahsulot va $_maxLabels tagacha yorliq tanlang.');
+      }
+      final id = const Uuid().v4();
+      final local = await _tryLocal(id);
+      if (local != null) {
+        if (mounted) setState(() => _job = local);
+        return;
+      }
+      if (!mounted) return;
       _preview ??= await _repo.preview(widget.storeId, _documentPayload());
-      _intentId ??= const Uuid().v4();
+      if (!mounted) return;
+      _intentId = id;
       final job = await _repo.submit(
           widget.storeId,
           {
@@ -210,7 +306,9 @@ class _PrintDialogState extends State<PrintDialog> {
     } catch (e) {
       if (mounted) {
         setState(() {
-          _error = PrintingRepository.error(e);
+          _error = _intentId == null && e is DioException && e.response == null
+              ? 'Ulanib bo‘lmadi. Topshiriq yuborilmadi. Tarmoqni tekshiring.'
+              : PrintingRepository.error(e);
           _canReset = PrintingRepository.isRejected(e);
         });
       }
@@ -226,9 +324,11 @@ class _PrintDialogState extends State<PrintDialog> {
       _error = null;
     });
     try {
-      final job = _job != null
-          ? await _repo.status(widget.storeId, _job!['id'].toString())
-          : await _repo.retry(_intentId!);
+      final job = _local
+          ? await _repo.localStatus(widget.storeId, _job!)
+          : _job != null
+              ? await _repo.status(widget.storeId, _job!['id'].toString())
+              : await _repo.retry(_intentId!);
       if (mounted) setState(() => _job = job);
       _watch();
     } catch (e) {
@@ -247,7 +347,8 @@ class _PrintDialogState extends State<PrintDialog> {
   void _watch() {
     if (!mounted) return;
     _timer?.cancel();
-    if (_job != null &&
+    if (!_local &&
+        _job != null &&
         [
           'queued',
           'claimed',
@@ -331,15 +432,25 @@ class _PrintDialogState extends State<PrintDialog> {
     final colors = Theme.of(context).colorScheme;
     final status = _job?['status']?.toString();
     final child = PopScope(
-        canPop: !_busy,
+        canPop: !_busy && !(_labels && _done),
+        onPopInvokedWithResult: (popped, result) {
+          if (!popped && !_busy && _labels && _done) {
+            Navigator.pop(context, true);
+          }
+        },
         child: Scaffold(
           appBar: AppBar(
               automaticallyImplyLeading: false,
-              title:
-                  Text(_receipt ? 'Chekni chop etish' : 'Barcode chop etish'),
+              title: Text(_receipt
+                  ? 'Chekni chop etish'
+                  : _labels
+                      ? 'Narx yorliqlari'
+                      : 'Barcode chop etish'),
               leading: IconButton(
                   tooltip: 'Yopish',
-                  onPressed: _busy ? null : () => Navigator.pop(context),
+                  onPressed: _busy
+                      ? null
+                      : () => Navigator.pop(context, _labels ? _done : null),
                   icon: const Icon(Icons.close))),
           body: _loading
               ? const Center(child: CircularProgressIndicator())
@@ -360,6 +471,7 @@ class _PrintDialogState extends State<PrintDialog> {
                         style: Theme.of(context).textTheme.titleLarge),
                     const SizedBox(height: 12),
                     Text('${_job!['profile_name']} · ${_job!['printer_name']}'),
+                    if (_local) const Text('Mahalliy tarmoq orqali'),
                     Text(
                         'Nusxalar / etiketkalar: ${_job!['document_type'] == 'barcode' ? _job!['total_labels'] : _job!['copies']}'),
                     if (_job!['message'] != null)
@@ -370,16 +482,29 @@ class _PrintDialogState extends State<PrintDialog> {
                     OutlinedButton(
                         onPressed: _busy ? null : _refresh,
                         child: const Text('Holatni tekshirish')),
-                    if ([
-                      'queued',
-                      'claimed',
-                      'rendering',
-                      'failed_before_submission'
-                    ].contains(status))
+                    if (_local &&
+                        status == 'rejected' &&
+                        widget.products.isNotEmpty)
+                      TextButton(
+                          onPressed: _busy
+                              ? null
+                              : () {
+                                  _job = null;
+                                  _load(fresh: true);
+                                },
+                          child: const Text('Sozlamalarni yangilash')),
+                    if (!_local &&
+                        [
+                          'queued',
+                          'claimed',
+                          'rendering',
+                          'failed_before_submission'
+                        ].contains(status))
                       TextButton(
                           onPressed: _busy ? null : _cancel,
                           child: const Text('Topshiriqni bekor qilish')),
-                    if ((!_receipt || _canReprintReceipt) &&
+                    if (!_local &&
+                        (!_receipt || _canReprintReceipt) &&
                         [
                           'spooled',
                           'completed_reported',
@@ -422,37 +547,139 @@ class _PrintDialogState extends State<PrintDialog> {
                         child: Column(
                             crossAxisAlignment: CrossAxisAlignment.stretch,
                             children: [
-                              if (!_online)
+                              if (_lan != null && !_receipt)
+                                const Padding(
+                                    padding: EdgeInsets.only(bottom: 12),
+                                    child: Text(
+                                        'Avval do‘kon tarmog‘i, ulanish imkoni bo‘lmasa server orqali yuboriladi.'))
+                              else if (!_online)
                                 Padding(
                                     padding: const EdgeInsets.only(bottom: 16),
                                     child: Text(
                                         'Kompyuter offline. So‘rov yuborilgach ko‘pi bilan 10 daqiqa kutiladi.',
                                         style: TextStyle(
                                             color: colors.onSurfaceVariant))),
-                              DropdownButtonFormField<String>(
-                                  value: _profileId,
-                                  isExpanded: true,
-                                  decoration: const InputDecoration(
-                                      labelText: 'Qog‘oz / etiketka o‘lchami'),
-                                  items: _profiles
-                                      .map((p) => DropdownMenuItem(
-                                          value: p['id'].toString(),
-                                          child: Text(p['name'].toString(),
-                                              overflow: TextOverflow.ellipsis)))
-                                      .toList(),
-                                  onChanged: _busy
-                                      ? null
-                                      : (v) {
-                                          _profileId = v;
-                                          _copies.text =
-                                              _profile?['default_copies']
-                                                      .toString() ??
-                                                  '1';
-                                          _changed();
-                                        }),
+                              if (_labels &&
+                                  _profiles.every((p) =>
+                                      p['width_mm'] != null &&
+                                      p['height_mm'] != null)) ...[
+                                Text('Shablon',
+                                    style: Theme.of(context)
+                                        .textTheme
+                                        .titleMedium),
+                                const SizedBox(height: 10),
+                                SizedBox(
+                                    height: 158,
+                                    child: ListView.separated(
+                                        scrollDirection: Axis.horizontal,
+                                        itemCount: _profiles.length,
+                                        separatorBuilder: (_, __) =>
+                                            const SizedBox(width: 10),
+                                        itemBuilder: (ctx, index) {
+                                          final profile = _profiles[index];
+                                          final selected =
+                                              _profileId == profile['id'];
+                                          return Semantics(
+                                              selected: selected,
+                                              child: InkWell(
+                                                  onTap: _busy
+                                                      ? null
+                                                      : () {
+                                                          _profileId =
+                                                              profile['id']
+                                                                  .toString();
+                                                          _changed();
+                                                        },
+                                                  borderRadius:
+                                                      BorderRadius.circular(14),
+                                                  child: Container(
+                                                      width: 145,
+                                                      padding:
+                                                          const EdgeInsets.all(
+                                                              9),
+                                                      decoration: BoxDecoration(
+                                                          border: Border.all(
+                                                              color: selected
+                                                                  ? colors
+                                                                      .primary
+                                                                  : colors
+                                                                      .outlineVariant,
+                                                              width: selected
+                                                                  ? 2
+                                                                  : 1),
+                                                          borderRadius:
+                                                              BorderRadius.circular(
+                                                                  14),
+                                                          color: selected
+                                                              ? colors
+                                                                  .primaryContainer
+                                                              : colors
+                                                                  .surfaceContainerLow),
+                                                      child: Column(
+                                                          crossAxisAlignment:
+                                                              CrossAxisAlignment
+                                                                  .start,
+                                                          children: [
+                                                            Expanded(
+                                                                child: LabelSample(
+                                                                    widget
+                                                                        .products
+                                                                        .first,
+                                                                    _storeName,
+                                                                    profile)),
+                                                            const SizedBox(
+                                                                height: 6),
+                                                            Text(
+                                                                profile['name']
+                                                                    .toString(),
+                                                                maxLines: 1,
+                                                                overflow:
+                                                                    TextOverflow
+                                                                        .ellipsis),
+                                                            Text(
+                                                                '${profile['width_mm']} × ${profile['height_mm']} mm',
+                                                                style: Theme.of(
+                                                                        context)
+                                                                    .textTheme
+                                                                    .bodySmall)
+                                                          ]))));
+                                        })),
+                                const SizedBox(height: 14),
+                              ] else
+                                DropdownButtonFormField<String>(
+                                    value: _profileId,
+                                    isExpanded: true,
+                                    decoration: const InputDecoration(
+                                        labelText:
+                                            'Qog‘oz / etiketka o‘lchami'),
+                                    items: _profiles
+                                        .map((p) => DropdownMenuItem(
+                                            value: p['id'].toString(),
+                                            child: Text(p['name'].toString(),
+                                                overflow:
+                                                    TextOverflow.ellipsis)))
+                                        .toList(),
+                                    onChanged: _busy
+                                        ? null
+                                        : (v) {
+                                            _profileId = v;
+                                            _copies.text =
+                                                _profile?['default_copies']
+                                                        .toString() ??
+                                                    '1';
+                                            _changed();
+                                          }),
                               const SizedBox(height: 12),
                               Text(
                                   'Printer: ${_profile?['printer_name'] ?? ''}'),
+                              if (_labels &&
+                                  _profile?['layout'] is Map &&
+                                  _profile?['layout']['show_price'] != true)
+                                Padding(
+                                    padding: const EdgeInsets.only(top: 8),
+                                    child: Text(
+                                        'Bu shablonda narx chiqmaydi. Narxli shablonni tanlang yoki admin panelda narxni yoqing.',
+                                        style: TextStyle(color: colors.error))),
                               const SizedBox(height: 16),
                               TextButton(
                                   onPressed: _busy
@@ -538,7 +765,8 @@ class _PrintDialogState extends State<PrintDialog> {
                                 child: FilledButton.icon(
                                     onPressed: _busy ? null : _submit,
                                     icon: const Icon(Icons.print, size: 20),
-                                    label: const Text('Print'))),
+                                    label: Text(
+                                        _labels ? 'Chop etish' : 'Print'))),
                           ]))
                       : const SizedBox.shrink())),
         ));
@@ -607,7 +835,9 @@ class _PrintHistoryScreenState extends State<PrintHistoryScreen> {
                           itemBuilder: (context, i) {
                             final job = _jobs![i];
                             return ListTile(
-                                leading: const Icon(Icons.print_outlined),
+                                leading: Icon(job['local'] == true
+                                    ? Icons.wifi
+                                    : Icons.print_outlined),
                                 title: Text(
                                     '${job['profile_name']} · ${job['printer_name']}'),
                                 subtitle: Text(PrintingRepository.statusLabel(

@@ -13,6 +13,7 @@ use App\Http\Controllers\Controller;
 use App\Services\Printing\PrintAccess;
 use Illuminate\Support\Facades\Storage;
 use App\Services\Printing\PrintJobService;
+use App\Services\Printing\LocalPrintAccess;
 use App\Services\Printing\PrintDocumentService;
 use App\Http\Requests\Printing\ReprintJobRequest;
 use App\Http\Requests\Printing\PrintDocumentRequest;
@@ -21,7 +22,7 @@ use Symfony\Component\HttpFoundation\StreamedResponse;
 
 class PrintingController extends Controller
 {
-    public function options(Request $request): JsonResponse
+    public function options(Request $request, LocalPrintAccess $local): JsonResponse
     {
         $store   = $request->attributes->get('flutter_store');
         $user    = $request->user();
@@ -33,13 +34,16 @@ class PrintingController extends Controller
             ->whereIn('document_type', array_filter([$receipt ? 'receipt' : null, $barcode ? 'barcode' : null]))->with('printer')->get();
 
         return response()->json(['data' => ['enabled' => true, 'auto_print_receipt' => $receipt && (bool) PrintStoreSetting::query()->where('store_id', $store->id)->value('auto_print_receipt'),
+            'lan'                                     => $barcode && $agent ? $local->options($agent, $user->id, $request->attributes->get('flutter_device')->id) : null,
+            'store_name'                              => $store->name,
+            'max_labels'                              => config('printing.max_labels'),
             'agent_online'                            => $agent?->last_seen_at?->gt(now()->subSeconds(config('printing.heartbeat_timeout_seconds'))) ?? false,
             'can_reprint_receipts'                    => PrintAccess::allows($user, $store->id, 'reprint_receipts'),
             'profiles'                                => $profiles->map(fn (PrintProfile $p): array => ['id' => $p->id, 'version' => $p->version,
                 'name'                                                                                       => $p->name, 'document_type' => $p->document_type, 'width_mm' => (float) $p->width_mm,
                 'height_mm'                                                                                  => $p->height_mm === null ? null : (float) $p->height_mm, 'is_default' => $p->is_default,
                 'selectable'                                                                                 => $p->selectable, 'default_copies' => $p->default_copies, 'max_copies' => $p->max_copies,
-                'printer_name'                                                                               => $p->printer?->name])->all()]]);
+                'layout'                                                                                     => $p->layout, 'printer_name' => $p->printer?->name])->all()]]);
     }
 
     public function preview(PrintDocumentRequest $request, PrintDocumentService $documents): JsonResponse

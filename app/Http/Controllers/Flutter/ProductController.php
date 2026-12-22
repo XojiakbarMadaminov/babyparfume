@@ -80,7 +80,7 @@ class ProductController extends Controller
         return response()->json(['barcode' => (string) $barcode]);
     }
 
-    public function lookup(SearchRequest $request): ProductResource
+    public function lookup(SearchRequest $request): ProductResource|JsonResponse
     {
         Gate::forUser($request->user())->authorize('viewAny', Product::class);
 
@@ -88,7 +88,10 @@ class ProductController extends Controller
         abort_if(blank($barcode), 422, 'Shtrix-kodni kiriting.');
 
         $store   = $request->attributes->get('flutter_store');
-        $product = $this->productsQuery((int) $store->id)->where('barcode', $barcode)->firstOrFail();
+        $product = $this->productsQuery((int) $store->id)->where('barcode', $barcode)->first();
+        if (!$product) {
+            return response()->json(['error' => ['code' => 'product_not_found', 'message' => 'Mahsulot topilmadi.']], 404);
+        }
 
         Gate::forUser($request->user())->authorize('view', $product);
 

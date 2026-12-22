@@ -14,6 +14,10 @@ class AgentHeartbeatRequest extends FormRequest
     public function rules(): array
     {
         return ['version'                          => ['required', 'string', 'max:50'], 'printers' => ['sometimes', 'array', 'max:100'],
+            'lan'                                  => ['sometimes', 'nullable', 'array:addresses,fingerprint'],
+            'lan.fingerprint'                      => ['required_with:lan', 'string', 'regex:/^[a-f0-9]{64}$/D'],
+            'lan.addresses'                        => ['required_with:lan', 'array', 'list', 'min:1', 'max:8'],
+            'lan.addresses.*'                      => ['ipv4', 'distinct', 'regex:/^(?:10\.|192\.168\.|172\.(?:1[6-9]|2[0-9]|3[01])\.)/'],
             'printers.*'                           => ['array:local_key,name,driver,capabilities'],
             'printers.*.local_key'                 => ['required', 'string', 'size:64', 'distinct', 'regex:/^[a-f0-9]+$/D'],
             'printers.*.name'                      => ['required', 'string', 'max:255'], 'printers.*.driver' => ['nullable', 'string', 'max:255'],

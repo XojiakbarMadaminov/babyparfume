@@ -13,12 +13,14 @@ class ProductFormDialog extends StatefulWidget {
   final ProductsRepository repository;
   final void Function(LocalProduct product) onCreated;
   final LocalProduct? existing;
+  final String? initialBarcode;
   const ProductFormDialog(
       {super.key,
       required this.storeId,
       required this.repository,
       required this.onCreated,
-      this.existing});
+      this.existing,
+      this.initialBarcode});
   @override
   State<ProductFormDialog> createState() => _ProductFormDialogState();
 }
@@ -80,7 +82,9 @@ class _ProductFormDialogState extends State<ProductFormDialog> {
           .map((v) => Map<String, dynamic>.from(v as Map))
           .toList();
       _name.text = data['name']?.toString() ?? '';
-      _barcode.text = data['barcode']?.toString() ?? '';
+      _barcode.text = widget.existing == null && widget.initialBarcode != null
+          ? widget.initialBarcode!
+          : data['barcode']?.toString() ?? '';
       _price.text = data['price']?.toString() ?? '';
       _cost.text = data['initial_price']?.toString() ?? '';
       _type = data['type']?.toString() ?? 'package';

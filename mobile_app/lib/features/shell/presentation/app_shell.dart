@@ -16,6 +16,7 @@ import '../../debtors/presentation/sms_balance_card.dart';
 import '../../pos/presentation/pos_screen.dart';
 import '../../pos/presentation/pos_widgets.dart';
 import '../../products/presentation/products_screen.dart';
+import '../../printing/presentation/price_labels_screen.dart';
 import '../../statistics/presentation/statistics_screen.dart';
 
 class AppShell extends StatefulWidget {
@@ -262,6 +263,8 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
                   '',
               revision: _revision,
               canSeeCostPrice: permissions['sales_cost_price'] == true,
+              canCreateProduct: permissions['create_product'] == true,
+              onProductCreated: () => setState(() => _revision++),
               canPrintReceipts:
                   (_session['printing'] as Map?)?['receipts'] == true,
               onViewStatistics: permissions['sales_statistics'] == true
@@ -280,6 +283,18 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
               canCreate: permissions['create_product'] == true),
           Icons.inventory_2_outlined,
           'Mahsulotlar');
+      if ((_session['printing'] as Map?)?['barcodes'] == true) {
+        add(
+            'products',
+            PriceLabelsScreen(
+                key: ValueKey('labels_$id'),
+                storeId: id,
+                revision: _revision,
+                canCreate: permissions['create_product'] == true,
+                onCreated: () => setState(() => _revision++)),
+            Icons.sell_outlined,
+            'Yorliqlar');
+      }
       add(
           'debtors',
           DebtorsScreen(
@@ -472,7 +487,9 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
                                                                 items[i].icon),
                                                         const SizedBox(
                                                             height: 8),
-                                                        Text(
+                                                        FittedBox(
+                                                          fit: BoxFit.scaleDown,
+                                                          child: Text(
                                                             items[i].label ??
                                                                 '',
                                                             style: TextStyle(
@@ -480,7 +497,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
                                                                 color: _index ==
                                                                         i
                                                                     ? navigationAccent
-                                                                    : navigationMuted)),
+                                                                    : navigationMuted))),
                                                       ]))))
                                   ]))))
                       : BottomNavigationBar(

@@ -374,7 +374,7 @@ class SyncCoordinator {
       }
       await apiClient.storage.setSession(session);
       final printing = session['printing'] as Map?;
-      if (printing?['receipts'] == true) {
+      if (printing?['receipts'] == true || printing?['barcodes'] == true) {
         try {
           await PrintingRepository(apiClient: apiClient, getDb: _getDb)
               .options(storeId);

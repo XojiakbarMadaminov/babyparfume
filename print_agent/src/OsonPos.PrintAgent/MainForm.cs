@@ -66,7 +66,11 @@ public sealed class MainForm : Form
             if (!Guid.TryParse(settings.AgentId, out var id)) return;
             var journal = new AgentJournal(Path.Combine(AgentStorage.Root, "journal", id.ToString()));
             foreach (var entry in journal.ReadAll().OrderByDescending(e => e.UpdatedAt).Take(10))
-                jobs.Items.Add(entry.Job.Id[..8] + " · " + entry.Stage + (entry.WindowsJobId is int spool ? " · Windows #" + spool : ""));
+            {
+                string channel = entry.LocalOwner == null ? "Server" : $"LAN · {entry.Job.Copies} ta";
+                string stage = entry.Stage == "submission_started" ? "unknown" : entry.Stage;
+                jobs.Items.Add(entry.Job.Id[..8] + " · " + channel + " · " + stage + (entry.WindowsJobId is int spool ? " · Windows #" + spool : ""));
+            }
         }
         catch (Exception e) { status.Text = "Jurnalni tekshiring: " + e.Message; }
     }

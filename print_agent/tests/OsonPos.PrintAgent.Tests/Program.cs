@@ -2,6 +2,10 @@ using OsonPos.PrintAgent;
 using System.Security.Cryptography;
 using System.Text;
 using System.Drawing.Printing;
+using System.Text.Json;
+using System.Net;
+using System.Net.Security;
+using System.Net.Sockets;
 
 int passed = 0;
 bool submittedDemo = false;
@@ -106,6 +110,129 @@ await Check("a receipt driver that ignores custom length is rejected", async () 
     catch (InvalidDataException) { rejected = true; }
     Assert(rejected, "ignored receipt length was accepted"); await Task.CompletedTask;
 });
+await Check("LAN labels are limited to the paired store, printer, signed permit and ticket lifetime", async () =>
+{
+    var journal = new AgentJournal(Path.Combine(root, "lan"));
+    var printer = new FakePrinter();
+    var gate = new SemaphoreSlim(1);
+    var agent = Guid.NewGuid().ToString();
+    string certificatePath = Path.Combine(root, "cert.dat");
+    using var certificate = LocalLabelServer.LoadCertificate(certificatePath);
+    using var restored = LocalLabelServer.LoadCertificate(certificatePath);
+    var pin = certificate.GetCertHashString(HashAlgorithmName.SHA256).ToLowerInvariant();
+    Assert(pin == restored.GetCertHashString(HashAlgorithmName.SHA256).ToLowerInvariant(), "printer identity changed");
+    var profile = new PrintProfile { Id = Guid.NewGuid(), Version = 3, Selectable = true, LoadedMedia = "barcode",
+        DocumentType = "barcode", WidthMm = 30, HeightMm = 20, MaxCopies = 20 };
+    var settings = new LocalSettings(DateTimeOffset.UtcNow, 1000, [profile]);
+    LocalLabels NewServer() => new(agent, "12", "demo", pin, new AgentJournal(journal.Root), gate,
+        (_,_) => printer.Prepare(Job(), [], CancellationToken.None).Result) { Settings = settings };
+    var labels = NewServer();
+    long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+    string Ticket(string store, long expires, string fingerprint)
+    {
+        var claims = new { agent_id = agent, store_id = store, user_id = 7, device_id = 9,
+            document_type = "barcode", fingerprint, expires };
+        string payload = Convert.ToBase64String(JsonSerializer.SerializeToUtf8Bytes(claims));
+        var key = HMACSHA256.HashData(Encoding.UTF8.GetBytes(Convert.ToHexStringLower(SHA256.HashData("demo"u8))),
+            Encoding.UTF8.GetBytes("osonpos-labels-v1:" + agent));
+        return payload + "." + Convert.ToBase64String(HMACSHA256.HashData(key, Encoding.UTF8.GetBytes(payload)));
+    }
+    string ticket = Ticket("12", now+3600, pin);
+    if (args is ["--flutter"])
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(35));
+        listener.Start();
+        var fixture = new LocalLabels(agent, "12", "demo", pin, new AgentJournal(Path.Combine(root, "mobile")), gate,
+            (paper, pages) =>
+            {
+                Assert(paper.Id == profile.Id && pages.Length == 1 && pages[0].Copies == 5, "wrong Flutter page count");
+                using var image = LabelRaster.Decode(240, 160, pages[0].Pixels);
+                int ink = Enumerable.Range(0, 240).Count(x => image.GetPixel(x, 110).R == 0);
+                Assert(ink is > 40 and < 190, "missing Flutter barcode");
+                return printer.Prepare(Job(), [], default).Result;
+            }) { Settings = settings };
+        Console.WriteLine("FLUTTER " + JsonSerializer.Serialize(new
+        {
+            port = ((IPEndPoint)listener.LocalEndpoint).Port,
+            lan = new { addresses = new[] { "192.168.1.42" }, agent_id = agent, ticket, fingerprint = pin, expires = now + 3600 },
+            profile = new { id = profile.Id, version = 3, width_mm = 30, height_mm = 20, layout = new { show_price = true } }
+        }));
+        for (int i = 0; i < 2; i++)
+        {
+            using var peer = await listener.AcceptTcpClientAsync(timeout.Token);
+            await LocalLabelServer.Exchange(peer, restored, fixture, timeout.Token);
+        }
+        Assert(printer.Count == 1, "Flutter status check printed again");
+        return;
+    }
+    foreach (string bad in new[]{ Ticket("13",now+3600,pin), Ticket("12",now-1,pin), Ticket("12",now+3600,"other"), "A" + ticket })
+    {
+        bool rejected = false;
+        try { labels.Authorize(bad); } catch (UnauthorizedAccessException) { rejected = true; }
+        Assert(rejected, "invalid permit accepted");
+    }
+    var req = new LabelRequest(Guid.NewGuid(), profile.Id, 3, now, [new(5, new byte[4800])]);
+    foreach (var invalid in new[]{req with {Version=2},req with {RequestedAt=now-600},
+        req with {Pages=[new(21,new byte[4800])]},req with {Pages=[new(1,new byte[100])]}})
+        Assert((await labels.Handle(ticket,invalid,default)).Status=="rejected","invalid request passed");
+    profile.LoadedMedia="receipt";
+    Assert((await labels.Handle(ticket,req,default)).Status=="rejected","wrong paper");
+    profile.LoadedMedia="barcode";
+    Assert(printer.Count==0,"invalid label was printed");
+    LocalLabels? changing = null;
+    changing = new LocalLabels(agent, "12", "demo", pin, new AgentJournal(journal.Root), gate,
+        (_, _) =>
+        {
+            changing!.Settings = null;
+            return printer.Prepare(Job(), [], default).Result;
+        }) { Settings = settings };
+    Assert((await changing.Handle(ticket, req, default)).Status == "rejected" && printer.Count == 0,
+        "disabled profile printed after preparation");
+    var results = await Task.WhenAll(Enumerable.Range(0, 3).Select(_=>Task.Run(()=>labels.Handle(ticket,req,default))));
+    Assert(printer.Count==1 && results.All(r=>r.Status=="spooled"),"duplicate LAN label");
+    Assert((await NewServer().Handle(ticket, req with {Pages=null},default)).WindowsJobId==42,"status lost");
+    using (var listener = new TcpListener(IPAddress.Loopback, 0))
+    using (var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(12)))
+    {
+        listener.Start();
+        var server = Task.Run(async () =>
+        {
+            using var peer = await listener.AcceptTcpClientAsync(timeout.Token);
+            await LocalLabelServer.Exchange(peer, restored, labels, timeout.Token);
+        });
+        using var client = new TcpClient();
+        await client.ConnectAsync((IPEndPoint)listener.LocalEndpoint, timeout.Token);
+        using var tls = new SslStream(client.GetStream(), false, (_, remote, _, _) =>
+            remote?.GetCertHashString(HashAlgorithmName.SHA256).ToLowerInvariant() == pin);
+        await tls.AuthenticateAsClientAsync("localhost").WaitAsync(timeout.Token);
+        async Task Frame(byte[] body)
+        {
+            await tls.WriteAsync(BitConverter.GetBytes(IPAddress.HostToNetworkOrder(body.Length)), timeout.Token);
+            await tls.WriteAsync(body, timeout.Token);
+        }
+        using var reader = new StreamReader(tls);
+        await Frame(Encoding.ASCII.GetBytes(ticket));
+        Assert(await reader.ReadLineAsync(timeout.Token)=="OK","LAN handshake");
+        await Frame(JsonSerializer.SerializeToUtf8Bytes(new {id=req.Id}));
+        string response = await reader.ReadLineAsync(timeout.Token) ?? "";
+        await server;
+        Assert(JsonSerializer.Deserialize<LabelResult>(response,AgentJson.Options)?.Status=="spooled","LAN status lookup");
+        Assert(printer.Count==1,"status request submitted another copy");
+    }
+    printer.ThrowAfterStart = true;
+    var next = req with {Id=Guid.NewGuid()};
+    Assert((await labels.Handle(ticket,next,default)).Status=="unknown","partial label status");
+    Assert((await NewServer().Handle(ticket,next,default)).Status=="unknown" && printer.Count==2,"partial label resubmitted");
+});
+await Check("monochrome label rows and private LAN address ranges", () =>
+{
+    using var image = LabelRaster.Decode(9,2,[128,0,0,128]);
+    Assert(image.GetPixel(0,0).R==0 && image.GetPixel(8,1).R==0 && image.GetPixel(1,0).R==255,"raster stride");
+    Assert(LocalLabelServer.IsPrivate(System.Net.IPAddress.Parse("172.16.2.3"))
+        && !LocalLabelServer.IsPrivate(System.Net.IPAddress.Parse("172.32.2.3")), "LAN filter");
+    return Task.CompletedTask;
+});
 if (args.Length == 2 && args[0] == "--printer")
 {
     await Check("installed receipt driver accepts an 80 mm receipt without submission", async () =>
@@ -114,6 +241,15 @@ if (args.Length == 2 && args[0] == "--printer")
         Assert(device.Layout.Bounds.Width <= device.Metrics.PrintableWidth, "receipt exceeds driver width");
         Assert(device.Layout.Bounds.Height <= device.Metrics.PrintableHeight, "receipt exceeds driver length");
         Console.WriteLine(System.Text.Json.JsonSerializer.Serialize(new { device.DriverPaperName, device.Metrics, device.Layout }, AgentJson.Options));
+        foreach (var (width, height) in new[] { (30, 20), (40, 30), (38, 58) })
+        {
+            try
+            {
+                using var label = new PrintDevice(args[1], width, height);
+                Console.WriteLine($"Label driver accepted {width} x {height} mm, {label.DpiX} dpi. No submission.");
+            }
+            catch (InvalidDataException e) { Console.WriteLine(e.Message); }
+        }
         await Task.CompletedTask;
     });
 }
@@ -137,7 +273,7 @@ if (args.Length == 2 && args[0] == "--print-demo")
         var job = Job();
         job.Profile = new() { PrinterName = printer.Name, LocalKey = printer.LocalKey, DocumentType = "receipt", WidthMm = 80 };
         using var prepared = await new WindowsPdfPrinter(Path.Combine(root, "demo")).Prepare(job, DemoReceiptPdf.Create(), CancellationToken.None);
-        int id = prepared.Submit("OsonPOS TEST 1.0.1", 1, id => Console.WriteLine("Windows spool job: " + id),
+        int id = prepared.Submit("OsonPOS TEST " + AgentVersion.Current, 1, id => Console.WriteLine("Windows spool job: " + id),
             () => { if (DateTimeOffset.UtcNow >= job.AutoSubmitUntil) throw new InvalidDataException("expired"); });
         Assert(id > 0, "Windows did not accept the diagnostic job");
         submittedDemo = true;

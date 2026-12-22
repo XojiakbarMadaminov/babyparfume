@@ -53,10 +53,10 @@ class PrintingSettings extends Page
         $store->getConnection()->transaction(function () use ($store): void {
             Store::query()->whereKey($store->id)->lockForUpdate()->firstOrFail();
             if (!PrintProfile::query()->where('store_id', $store->id)->exists()) {
-                foreach ([['Chek 58 mm', 'receipt', 58, null], ['Chek 80 mm', 'receipt', 80, null], ['Barcode 30×20', 'barcode', 30, 20], ['Barcode 57×30', 'barcode', 57, 30]] as $i => [$name,$type,$width,$height]) {
+                foreach ([['Chek 58 mm', 'receipt', 58, null], ['Chek 80 mm', 'receipt', 80, null], ['Barcode 30×20', 'barcode', 30, 20], ['Barcode 57×30', 'barcode', 57, 30], ['Narx yorlig‘i 40×30', 'barcode', 40, 30], ['Vertikal 38×58', 'barcode', 38, 58]] as $i => [$name,$type,$width,$height]) {
                     PrintProfile::query()->create(['store_id' => $store->id, 'name' => $name, 'document_type' => $type,
                         'width_mm'                            => $width, 'height_mm' => $height, 'is_default' => in_array($i, [1, 2]),
-                        'layout'                              => ['margin_mm' => 1, 'symbology' => 'auto', 'show_price' => (bool) GeneralSetting::query()->value('barcode_show_price')]]);
+                        'layout'                              => ['margin_mm' => 1, 'symbology' => 'auto', 'show_price' => $i >= 4 || (bool) GeneralSetting::query()->value('barcode_show_price')]]);
                 }
             }
         });
@@ -87,12 +87,17 @@ class PrintingSettings extends Page
         $this->autoReceipt = (bool) PrintStoreSetting::query()->where('store_id', $store->id)->value('auto_print_receipt');
     }
 
-    public function addProfile(): void
+    public function addProfile(string $preset = ''): void
     {
         $this->store();
-        $this->profiles[] = ['id' => (string) Str::uuid(), 'name' => 'Yangi profil', 'document_type' => 'barcode', 'width_mm' => 30,
-            'height_mm'           => 20, 'printer_id' => null, 'active' => true, 'selectable' => true, 'is_default' => false,
-            'default_copies'      => 1, 'max_copies' => 100, 'margin_mm' => 1, 'show_price' => false, 'symbology' => 'auto'];
+        [$name, $width, $height] = match ($preset) {
+            '40x30' => ['Narx yorlig‘i 40×30', 40, 30],
+            '38x58' => ['Vertikal 38×58', 38, 58],
+            default => ['Yangi profil', 30, 20],
+        };
+        $this->profiles[] = ['id' => (string) Str::uuid(), 'name' => $name, 'document_type' => 'barcode', 'width_mm' => $width,
+            'height_mm'           => $height, 'printer_id' => null, 'active' => true, 'selectable' => true, 'is_default' => false,
+            'default_copies'      => 1, 'max_copies' => 100, 'margin_mm' => 1, 'show_price' => $preset !== '', 'symbology' => 'auto'];
     }
 
     public function save(): void

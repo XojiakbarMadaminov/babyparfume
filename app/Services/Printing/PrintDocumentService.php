@@ -39,12 +39,20 @@ class PrintDocumentService
         $sourceKey   = null;
         $totalLabels = 0;
         if ($profile->document_type === 'barcode') {
-            $payload = ['store_name' => $store->name, 'labels' => []];
+            $payload  = ['store_name' => $store->name, 'labels' => []];
+            $products = app(\App\Services\FlutterSyncService::class)->productsQuery($store->id)
+                ->withoutEagerLoads()->whereKey(array_column($data['items'], 'product_id'))
+                ->get(['id', 'name', 'price', 'barcode'])->keyBy('id');
             foreach ($data['items'] as $item) {
-                $product = app(\App\Services\FlutterSyncService::class)->productsQuery($store->id)->findOrFail($item['product_id']);
-                $code    = (string) $product->barcode;
-                $format  = $profile->layout['symbology'] ?? 'auto';
-                $ean     = preg_match('/^\d{13}$/D', $code) && $this->validEan($code);
+                $product = $products->get($item['product_id']);
+                abort_unless($product, 404, 'Mahsulot topilmadi.');
+                if ((isset($item['expected_barcode']) && $item['expected_barcode'] !== (string) $product->barcode)
+                    || (isset($item['expected_price']) && (int) $item['expected_price'] !== (int) $product->price)) {
+                    throw ValidationException::withMessages(['items' => $product->name . ': narx yoki shtrix-kod o‘zgardi. Ma’lumotlarni sinxronlab, qayta tasdiqlang.']);
+                }
+                $code   = (string) $product->barcode;
+                $format = $profile->layout['symbology'] ?? 'auto';
+                $ean    = preg_match('/^\d{13}$/D', $code) && $this->validEan($code);
                 if ($format === 'auto') {
                     $format = $ean ? 'EAN13' : 'C128';
                 }

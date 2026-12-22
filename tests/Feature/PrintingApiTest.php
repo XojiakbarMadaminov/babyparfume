@@ -54,6 +54,35 @@ function makePrintingJob(object $test): array
     return [$job->json('data.id'), $intent, $preview->json('data.document_id')];
 }
 
+it('authorizes only store label printers to accept offline jobs from an allowed user', function (): void {
+    $endpoint  = ['addresses' => ['192.168.1.8'], 'fingerprint' => str_repeat('a', 64)];
+    $heartbeat = ['version' => '1.1.0', 'lan' => $endpoint, 'printers' => [[
+        'local_key' => $this->printer->local_key, 'name' => $this->printer->name,
+    ]]];
+    $this->withToken($this->agentToken)->postJson('/api/print-agent/v1/heartbeat', $heartbeat)
+        ->assertOk()->assertJsonPath('data.profiles.0.selectable', true)
+        ->assertJsonPath('data.profiles.0.loaded_media', 'barcode');
+    $response = $this->withToken($this->token)->getJson($this->base . '/printing/options')
+        ->assertOk()->assertJsonPath('data.lan.addresses.0', '192.168.1.8')
+        ->assertJsonPath('data.profiles.0.layout.show_price', true);
+    [$payload, $signature] = explode('.', $response->json('data.lan.ticket'));
+    $key                   = hash_hmac('sha256', 'osonpos-labels-v1:' . $this->agent->id, hash('sha256', $this->agentToken), true);
+    $claims                = json_decode(base64_decode($payload), true, flags: JSON_THROW_ON_ERROR);
+    expect(base64_decode($signature))->toBe(hash_hmac('sha256', $payload, $key, true))
+        ->and($claims['agent_id'])->toBe($this->agent->id)
+        ->and($claims['user_id'])->toBe($this->user->id)
+        ->and($claims['document_type'])->toBe('barcode')
+        ->and($claims['expires'])->toBeLessThanOrEqual(now()->addHours(10)->timestamp);
+    $this->user->revokePermissionTo('print_barcodes');
+    $this->withToken($this->token)->getJson($this->base . '/printing/options')->assertOk()->assertJsonPath('data.lan', null);
+});
+
+it('rejects public and loopback print agent addresses', function (string $address): void {
+    $this->withToken($this->agentToken)->postJson('/api/print-agent/v1/heartbeat', [
+        'version' => '1.1.0', 'lan' => ['addresses' => [$address], 'fingerprint' => str_repeat('a', 64)],
+    ])->assertUnprocessable()->assertJsonValidationErrors('lan.addresses.0');
+})->with(['8.8.8.8', '127.0.0.1', '169.254.169.254', '172.32.1.4']);
+
 it('creates an immutable barcode preview without printing or changing the product', function (): void {
     $p = $this->withToken($this->token)->postJson($this->base . '/printing/preview', $this->previewPayload)->assertCreated()->assertJsonPath('data.total_labels', 2);
     $this->assertDatabaseCount('print_jobs', 0);
@@ -68,6 +97,45 @@ it('creates an immutable barcode preview without printing or changing the produc
     $this->product->update(['name' => 'Changed']);
     expect($d->fresh()->payload['labels'][0]['name'])->toBe('Ўзбек атир');
 });
+
+it('prevents a server fallback from silently printing a changed price or barcode', function (): void {
+    $payload                                 = $this->previewPayload;
+    $payload['items'][0]['expected_barcode'] = '0012345678905';
+    $payload['items'][0]['expected_price']   = (int) $this->product->price;
+    $this->withToken($this->token)->postJson($this->base . '/printing/preview', $payload)->assertCreated();
+    $this->product->increment('price');
+    $this->withToken($this->token)->postJson($this->base . '/printing/preview', $payload)->assertUnprocessable()->assertJsonValidationErrors('items');
+    $payload['items'][0]['expected_price']++;
+    $payload['items'][0]['expected_barcode'] = '123';
+    $this->withToken($this->token)->postJson($this->base . '/printing/preview', $payload)->assertUnprocessable()->assertJsonValidationErrors('items');
+    $this->assertDatabaseCount('print_documents', 1);
+    $this->assertDatabaseCount('print_jobs', 0);
+});
+
+it('keeps long product and store names within one page per price label', function (int $width, int $height): void {
+    $this->profile->update(['width_mm' => $width, 'height_mm' => $height]);
+    $this->store->update(['name' => 'Parfyumeriya do‘koni markaziy filial']);
+    $this->product->update(['name' => 'Dior Sauvage Eau de Parfum 100 ml Fransiya', 'price' => 1500000]);
+    $this->withToken($this->token)->postJson($this->base . '/printing/preview', $this->previewPayload)
+        ->assertCreated()->assertJsonPath('data.total_labels', 2);
+})->with([[30, 20], [40, 30], [38, 58]]);
+
+it('adds and renders each price label preset', function (string $preset, int $width, int $height): void {
+    $this->actingAs($this->user);
+    Livewire\Livewire::test(App\Filament\Pages\PrintingSettings::class)
+        ->call('addProfile', $preset)
+        ->assertSet('profiles.1.width_mm', $width)
+        ->assertSet('profiles.1.height_mm', $height)
+        ->assertSet('profiles.1.show_price', true);
+    $this->profile->update(['width_mm' => $width, 'height_mm' => $height]);
+    $this->product->update(['name' => 'Chortoq 0.5 litr', 'price' => 7500]);
+    $payload                       = $this->previewPayload;
+    $payload['items'][0]['copies'] = 5;
+    $d                             = app(App\Services\Printing\PrintDocumentService::class)->create($this->user, $this->store, null, $payload)['document'];
+    expect($d->total_labels)->toBe(5)
+        ->and($d->payload['labels'][4]['barcode'])->toBe('0012345678905')
+        ->and((float) $d->payload['labels'][4]['price'])->toBe(7500.0);
+})->with([['40x30', 40, 30], ['38x58', 38, 58]]);
 
 it('deduplicates jobs across retries including an expired preview token', function (): void {
     [$id, $intent] = makePrintingJob($this);

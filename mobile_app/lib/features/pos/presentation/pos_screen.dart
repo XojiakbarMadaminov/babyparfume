@@ -19,6 +19,7 @@ import '../../../core/sync/outbox_manager.dart';
 import '../../debtors/data/debtors_repository.dart';
 import '../../products/data/products_repository.dart';
 import '../../products/presentation/barcode_scanner_sheet.dart';
+import '../../products/presentation/scanned_product.dart';
 
 class CartItem {
   final LocalProduct product;
@@ -54,6 +55,8 @@ class PosScreen extends StatefulWidget {
   final DebtorsRepository? debtorsRepository;
   final OfflineSaleService? saleService;
   final bool canPrintReceipts;
+  final bool canCreateProduct;
+  final VoidCallback? onProductCreated;
   final PrintingRepository? printingRepository;
 
   const PosScreen({
@@ -70,6 +73,8 @@ class PosScreen extends StatefulWidget {
     this.debtorsRepository,
     this.saleService,
     this.canPrintReceipts = false,
+    this.canCreateProduct = false,
+    this.onProductCreated,
     this.printingRepository,
   });
 
@@ -455,32 +460,24 @@ class _PosScreenState extends State<PosScreen> {
   }
 
   void _openBarcodeScanner() {
-    final messenger = ScaffoldMessenger.of(context);
     showModalBottomSheet(
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
       builder: (context) => BarcodeScannerSheet(
-        onBarcodeScanned: (barcode) async {
-          final product =
-              await _productsRepo.findByBarcode(widget.storeId, barcode);
-          if (product != null) {
-            _addToCart(product);
-            messenger.showSnackBar(
-              SnackBar(
-                content: Text("${product.name} savatga qo'shildi!"),
-              ),
-            );
-          } else {
-            messenger.showSnackBar(
-              SnackBar(
-                content: Text("Barkod bo'yicha mahsulot topilmadi: $barcode"),
-              ),
-            );
-          }
-        },
+        onBarcodeScanned: _scanned,
       ),
     );
+  }
+
+  Future<void> _scanned(String barcode) async {
+    final product = await resolveScannedProduct(context,
+        repository: _productsRepo,
+        storeId: widget.storeId,
+        barcode: barcode,
+        canCreate: widget.canCreateProduct,
+        onCreated: widget.onProductCreated);
+    if (mounted && product != null) await _addToCart(product);
   }
 
   Future<LocalClient?> _newClient() async {
@@ -1388,20 +1385,7 @@ class _PosScreenState extends State<PosScreen> {
                                               child: TextField(
                                                   controller: _searchController,
                                                   onChanged: _onSearch,
-                                                  onSubmitted: (barcode) async {
-                                                    final product =
-                                                        await _productsRepo
-                                                            .findByBarcode(
-                                                                widget.storeId,
-                                                                barcode.trim());
-                                                    if (!mounted) return;
-                                                    if (product != null) {
-                                                      _addToCart(product);
-                                                    } else {
-                                                      _notice(
-                                                          'Shtrix-kod bo‘yicha mahsulot topilmadi.');
-                                                    }
-                                                  },
+                                                  onSubmitted: _scanned,
                                                   textInputAction:
                                                       TextInputAction.search,
                                                   decoration: InputDecoration(
